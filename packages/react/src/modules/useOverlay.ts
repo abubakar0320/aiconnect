@@ -1,10 +1,10 @@
 // How a module that floats over the page opens and closes: the open state, kept by the site or by the module; the
 // open layer in the browser's top layer (topLayer.ts); Escape to close, which the connect window takes first while it
 // is open; the page held behind the module while it covers the screen (pageLock.ts), where the browser's close
-// watcher takes Back on a phone and Escape (closeRequest.ts); focus moved into the module on open and back to the
-// module's button on close. useFocusTrap.ts keeps the focus inside the full page mode while it is open. A module
-// keeps whether it is open beside its conversation, and opens again on the next page where it leaves that page
-// usable.
+// watcher takes Back on a phone and Escape (closeRequest.ts); focus moved into the module when the visitor opens
+// it and back to the module's button on close (overlayFocus.ts). useFocusTrap.ts keeps the focus inside the full
+// page mode while it is open. A module keeps whether it is open beside its conversation, and opens again on the
+// next page where it leaves that page usable.
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
@@ -13,6 +13,7 @@ import { hasCloseWatcher, useCloseRequest } from './closeRequest.ts';
 import { escapeOwnedElsewhere } from './escapeOwner.ts';
 import { COVERS_SCREEN, pointsByTouch, useMediaQuery } from './mediaQuery.ts';
 import { isImeKey } from './inputMethod.ts';
+import { focusAfterOpenChange } from './overlayFocus.ts';
 import { useCoveringLayer } from './pageLock.ts';
 import { useTopLayer } from './topLayer.ts';
 import { keepOpen, reopens } from '../savedConversation.ts';
@@ -36,16 +37,21 @@ export interface KeptOpen {
 
 function useOpenState({ open, defaultOpen = false, onOpenChange }: AiOverlayProps, key: string | null) {
   const [own, setOwn] = useState(defaultOpen);
-  // `restored` marks the opening of a module the visitor left open on the page before, which the visitor did not ask
-  // for on this page.
+  // Whether the current opening is a module the visitor left open on the page before, which the visitor did not
+  // ask for on this page. It is kept until the module closes, so the close knows how it was opened, and the
+  // focus follows it (overlayFocus.ts).
+  const restoredOpeningRef = useRef(false);
   const setOpen = useCallback((next: boolean, restored = false) => {
+    if (next) {
+      restoredOpeningRef.current = restored;
+    }
     setOwn(next);
     onOpenChange?.(next, { restored });
     if (key) {
       keepOpen(key, next);
     }
   }, [onOpenChange, key]);
-  return [open ?? own, setOpen] as const;
+  return [open ?? own, setOpen, restoredOpeningRef] as const;
 }
 
 // Opens the module again once the page took back a conversation the visitor left open, where the module leaves
@@ -94,10 +100,13 @@ function useEscape(open: boolean, close: () => void, watched: boolean, layerRef:
   }, [open, isPickerOpen, close, watched, layerRef]);
 }
 
-// On open the focus moves to the question box, or to the module itself on a touch screen, where the
-// box would open the keyboard before the visitor asks for it. On close it goes back to the module's
-// button, or, for a module the site opened from its own control, to the element that held it before.
-function useFocusOnOpen(open: boolean, { layerRef, fieldRef, launcherRef }: OverlayRefs) {
+// On an opening the visitor asked for, the focus moves to the question box, or to the module itself on a
+// touch screen, where the box would open the keyboard before the visitor asks for it. A module that opened
+// again by itself on the next page leaves the focus at the top of that page, so its first Tab reaches the
+// page and not the chat. On close the focus goes back to the module's button, or, for a module the site
+// opened from its own control, to the element that held it before (overlayFocus.ts).
+function useFocusOnOpen(open: boolean, restoredOpeningRef: RefObject<boolean>,
+  { layerRef, fieldRef, launcherRef }: OverlayRefs) {
   const wasOpen = useRef(open);
   const opener = useRef<HTMLElement | null>(null);
   useEffect(() => {
@@ -105,17 +114,35 @@ function useFocusOnOpen(open: boolean, { layerRef, fieldRef, launcherRef }: Over
       return;
     }
     wasOpen.current = open;
-    if (open) {
-      opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      (pointsByTouch() ? layerRef.current : fieldRef.current ?? layerRef.current)?.focus();
-    } else {
-      (launcherRef.current ?? opener.current)?.focus();
+    const restored = restoredOpeningRef.current;
+    if (!open) {
+      restoredOpeningRef.current = false;
     }
-  }, [open, layerRef, fieldRef, launcherRef]);
+    if (open && !restored) {
+      opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+    const move = focusAfterOpenChange({
+      open,
+      restored,
+      touch: open && pointsByTouch(),
+      focusInsideLayer: layerRef.current?.contains(document.activeElement) ?? false,
+      hasField: fieldRef.current !== null,
+      hasLauncher: launcherRef.current !== null,
+      hasOpener: opener.current !== null,
+    });
+    const target = {
+      field: fieldRef.current,
+      layer: layerRef.current,
+      launcher: launcherRef.current,
+      opener: opener.current,
+      none: null,
+    }[move];
+    target?.focus();
+  }, [open, restoredOpeningRef, layerRef, fieldRef, launcherRef]);
 }
 
 export function useOverlay(props: AiOverlayProps, cover: OverlayCover, kept: KeptOpen) {
-  const [open, setOpen] = useOpenState(props, kept.key);
+  const [open, setOpen, restoredOpeningRef] = useOpenState(props, kept.key);
   const layerRef = useRef<HTMLElement>(null);
   const fieldRef = useRef<HTMLTextAreaElement>(null);
   const launcherRef = useRef<HTMLButtonElement>(null);
@@ -133,7 +160,7 @@ export function useOverlay(props: AiOverlayProps, cover: OverlayCover, kept: Kep
   useCloseRequest(watched, close);
   useTopLayer(layerRef, open);
   useReopen(kept, covers, setOpen);
-  useFocusOnOpen(open, { layerRef, fieldRef, launcherRef });
+  useFocusOnOpen(open, restoredOpeningRef, { layerRef, fieldRef, launcherRef });
   const layer = useMemo(() => ({ shown: open, watched }), [open, watched]);
   return { open, show, close, toggle, layerRef, fieldRef, launcherRef, titleId, layerId, layer };
 }
